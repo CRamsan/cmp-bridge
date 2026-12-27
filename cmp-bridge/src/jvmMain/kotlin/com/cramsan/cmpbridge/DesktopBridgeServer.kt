@@ -6,7 +6,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.jetbrains.skiko.SkiaLayer
-import org.jetbrains.skiko.toBufferedImage
 import java.awt.Component
 import java.awt.Container
 import java.awt.Toolkit
@@ -16,10 +15,8 @@ import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
-import java.io.ByteArrayOutputStream
 import java.net.ServerSocket
 import java.util.Base64
-import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 
 /**
@@ -283,14 +280,10 @@ object DesktopBridgeServer {
     /**
      * Captures the window's current frame as a base64-encoded PNG via [SkiaLayer.screenshot] —
      * Skia's own in-process capture of what it actually rendered, not a re-derivation through AWT.
-     * Only the PNG encoding is the JDK's: Skia's `Image.encodeToData` changed signature in Compose
-     * Multiplatform 1.13, so a build against either version fails at runtime on the other.
      */
     private fun captureScreenshot(window: Window): String {
         val bitmap = skiaLayer(window).screenshot() ?: error("SkiaLayer.screenshot() returned no bitmap")
-        val png = ByteArrayOutputStream()
-        check(ImageIO.write(bitmap.toBufferedImage(), "png", png)) { "Failed to encode screenshot to PNG" }
-        return Base64.getEncoder().encodeToString(png.toByteArray())
+        return Base64.getEncoder().encodeToString(bitmap.encodeToPng())
     }
 
     /**
