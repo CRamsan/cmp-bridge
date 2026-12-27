@@ -303,6 +303,9 @@ gaps are tracked rather than silently swallowed:
 - `ExposedDropdownMenu` options are readable on web but not clickable — the click lands
   on the right element, Compose just never registers it. `DemoScenarioTest`'s web case
   only checks the field's default state as a result.
+- On Compose Multiplatform 1.11.1 the accessibility DOM stops updating for good once any popup
+  (dropdown, dialog) closes, because Compose only tracks the most recently opened one. Nothing
+  short of reloading the page recovers it; 1.13.0 fixed it.
 
 Callers driving both platforms with the same test code should treat these as platform
 capability differences to poll/branch around, not as bugs in the caller's own test.

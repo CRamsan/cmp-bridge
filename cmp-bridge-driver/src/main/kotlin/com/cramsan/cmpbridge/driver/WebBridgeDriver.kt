@@ -6,6 +6,7 @@ import com.microsoft.playwright.BrowserType
 import com.microsoft.playwright.Page
 import com.microsoft.playwright.Playwright
 import com.microsoft.playwright.PlaywrightException
+import com.microsoft.playwright.TimeoutError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -16,28 +17,90 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
 
 private val json = Json { ignoreUnknownKeys = true }
 
 /**
+ * Finds Compose Web's accessibility root, or `null` before the app has mounted. It sits inside a
+ * shadow root, which a plain `document.getElementById` can't see into. Which element hosts that
+ * shadow root depends on the Compose version — the viewport container itself (normally `<body>`)
+ * up to 1.10, a `<div>` nested inside it from 1.11 — so every open shadow root is searched.
+ */
+private const val FIND_ACCESSIBILITY_ROOT_JS = """
+    function findAccessibilityRoot(scope) {
+        const root = scope.querySelector('#cmp_a11y_root');
+        if (root) return root;
+        for (const element of scope.querySelectorAll('*')) {
+            const nested = element.shadowRoot && findAccessibilityRoot(element.shadowRoot);
+            if (nested) return nested;
+        }
+        return null;
+    }
+"""
+
+private const val ACCESSIBILITY_TREE_READY_JS = """
+() => {
+    $FIND_ACCESSIBILITY_ROOT_JS
+    return findAccessibilityRoot(document)?.children.length > 0;
+}
+"""
+
+/** The element that currently receives keystrokes, looked up through shadow roots like the above. */
+private const val FIND_FOCUSED_ELEMENT_JS = """
+    function findFocusedElement() {
+        let element = document.activeElement;
+        while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+        return element;
+    }
+"""
+
+private const val FOCUSED_ELEMENT_JS = """
+() => {
+    $FIND_FOCUSED_ELEMENT_JS
+    return findFocusedElement();
+}
+"""
+
+private const val TWO_ANIMATION_FRAMES_JS =
+    "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))"
+
+private const val EDITABLE_FOCUS_MOVED_JS = """
+previous => {
+    $FIND_FOCUSED_ELEMENT_JS
+    const focused = findFocusedElement();
+    return focused !== previous && (focused?.isContentEditable || focused?.matches('input, textarea'));
+}
+"""
+
+/**
  * Walks Compose Web's built-in accessibility DOM (`#cmp_a11y_root`) into the same [HierarchyNode]
- * shape the desktop bridge produces. Reached via `document.body.shadowRoot`, since Compose Web
- * mounts it inside a shadow root a plain `document.getElementById` can't see into.
+ * shape the desktop bridge produces.
  *
  * `enabled` is always `true` (Compose Web doesn't mark disabled elements); `actions` only infers
  * `"OnClick"` from an interactive ARIA role; `text` reports `""` rather than `null` for elements
- * with no textual content.
+ * with no textual content. Bounds are clipped to the browser window, so a node scrolled out of it
+ * reports zero bounds like it does on desktop, instead of a position no click can reach.
  *
  * Known gap: password fields aren't masked here — see
  * https://github.com/CRamsan/cmp-bridge/issues/2.
  */
 private const val WALK_ACCESSIBILITY_TREE_JS = """
 () => {
+    $FIND_ACCESSIBILITY_ROOT_JS
     const INTERACTIVE_ROLES = ['button', 'checkbox', 'switch', 'radio', 'tab'];
-    function walk(el) {
+    function visibleBounds(el) {
         const rect = el.getBoundingClientRect();
+        const left = Math.max(rect.left, 0);
+        const top = Math.max(rect.top, 0);
+        const width = Math.min(rect.right, window.innerWidth) - left;
+        const height = Math.min(rect.bottom, window.innerHeight) - top;
+        return width > 0 && height > 0 ? { left, top, width, height } : { left: 0, top: 0, width: 0, height: 0 };
+    }
+    function walk(el) {
+        const rect = visibleBounds(el);
         const role = el.getAttribute('role');
         return {
             testTag: el.id || null,
@@ -53,7 +116,7 @@ private const val WALK_ACCESSIBILITY_TREE_JS = """
             children: Array.from(el.children).map(walk),
         };
     }
-    const root = document.body.shadowRoot?.getElementById('cmp_a11y_root');
+    const root = findAccessibilityRoot(document);
     const children = root ? Array.from(root.children).map(walk) : [];
     return JSON.stringify({
         testTag: null, role: null, text: null, contentDescription: null,
@@ -92,21 +155,55 @@ class WebBridgeDriver private constructor(
     }
 
     override fun setText(tag: String, text: String) {
-        click(tag)
+        clickAndAwaitFocus(tag)
         // Select all existing content first so writing replaces it rather than inserting at the
-        // cursor on top of it. Typing a non-empty string over a selection replaces it as a
-        // matter of course, but an empty string sends zero keystrokes, so clearing needs an
+        // cursor on top of it. Inserting a non-empty string over a selection replaces it as a
+        // matter of course, but an empty string inserts nothing, so clearing needs an
         // explicit Delete or it'd be a no-op. Compose binds select-all to the browser platform's
         // menu modifier — Cmd on a macOS host, Ctrl elsewhere — so the chord must be portable too,
         // or it's silently ignored on a Mac and the new text lands on top of the old.
         playwrightCall {
             page.keyboard().press("ControlOrMeta+A")
+            awaitInputProcessed()
             if (text.isEmpty()) {
                 page.keyboard().press("Delete")
             } else {
-                page.keyboard().type(text)
+                // One insertion, not a keystroke per character: Compose Web drops and reorders
+                // characters whose keystrokes arrive a few milliseconds apart.
+                page.keyboard().insertText(text)
             }
+            awaitInputProcessed()
         }
+    }
+
+    /**
+     * Compose Web queues input events and applies them on the next animation frame, then writes the
+     * result back to its hidden input. Input that arrives in between can be overwritten and lost.
+     */
+    private fun awaitInputProcessed() {
+        page.evaluate(TWO_ANIMATION_FRAMES_JS)
+    }
+
+    /**
+     * Clicks [tag] and waits for the browser's focus to follow. Compose Web gives each focused text
+     * field a hidden input of its own, created and focused a few frames after the click; anything
+     * typed before then is lost or lands in the previously focused field. Focus doesn't move when
+     * [tag] already had it, so running out of time here isn't an error.
+     */
+    private fun clickAndAwaitFocus(tag: String) = playwrightCall {
+        val previous = page.evaluateHandle(FOCUSED_ELEMENT_JS)
+        click(tag)
+        try {
+            page.waitForFunction(
+                EDITABLE_FOCUS_MOVED_JS,
+                previous,
+                Page.WaitForFunctionOptions().setTimeout(FOCUS_TIMEOUT.toDouble(DurationUnit.MILLISECONDS)),
+            )
+        } catch (_: TimeoutError) {
+            // Already focused.
+        }
+        previous.dispose()
+        awaitInputProcessed()
     }
 
     override fun scroll(anchorTag: String, deltaY: Int) = playwrightCall {
@@ -129,6 +226,7 @@ class WebBridgeDriver private constructor(
         // connect()'s own accessibility-root-ready probe timeout — unrelated to BridgeDriver's
         // own waitForTagVisibility/waitForText polling (defaultTimeout/pollInterval below).
         private val BRIDGE_TIMEOUT: Duration = 30.seconds
+        private val FOCUS_TIMEOUT: Duration = 500.milliseconds
         private val CHROMIUM_INSTALL_TIMEOUT: Duration = 600.seconds
         private val OUTPUT_DRAIN_TIMEOUT: Duration = 2.seconds
 
@@ -169,7 +267,7 @@ class WebBridgeDriver private constructor(
                 // The accessibility root exists once ComposeViewport starts, but only gets children
                 // after the first semantics sync — wait for that before treating the app as ready.
                 page.waitForFunction(
-                    "() => document.body.shadowRoot?.getElementById('cmp_a11y_root')?.children.length > 0",
+                    ACCESSIBILITY_TREE_READY_JS,
                     null,
                     Page.WaitForFunctionOptions().setTimeout(BRIDGE_TIMEOUT.toDouble(DurationUnit.MILLISECONDS)),
                 )
